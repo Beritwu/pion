@@ -866,11 +866,40 @@ jobs:
           cache: false # no package cache: see windows-x86_64-bootstrap
           # Only the openssl CLI is needed (std/tls e2e test certificates; TLS on
           # Windows is Schannel): the MSYS `openssl` package, not the MinGW library.
+          # Skip the 472 MiB mingw-w64-ucrt-x86_64-gcc download/unpack (36-88 s):
+          # the windows-2025 runner image preinstalls UCRT64 MinGW-w64 gcc/g++/binutils
+          # at C:\mingw64\bin (windows-x86_64-bootstrap still uses MSYS2 GCC for the
+          # example-size.tsv ratchet). The next step verifies _UCRT once up front
+          # (with fail-open pacman fallback) and exports PION_WIN_MINGW_BIN.
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
             openssl
             gzip
             diffutils
+
+      - name: Configure UCRT64 MinGW toolchain
+        run: |
+          is_ucrt64_mingw_dir() {
+            _d="$1"
+            [ -x "$_d/gcc.exe" ] && [ -x "$_d/g++.exe" ] &&
+              "$_d/gcc.exe" -dumpmachine 2>/dev/null | grep -qiE 'x86_64.*mingw' &&
+              printf '#include <stdio.h>\n' | "$_d/gcc.exe" -dM -E - 2>/dev/null | grep -q '_UCRT'
+          }
+          MINGW_BIN=""
+          for _cand in /ucrt64/bin /c/mingw64/bin; do
+            if is_ucrt64_mingw_dir "$_cand"; then
+              MINGW_BIN="$_cand"
+              break
+            fi
+          done
+          if [ -z "$MINGW_BIN" ]; then
+            echo "NOTE: preinstalled UCRT64 MinGW GCC absent; falling back to pacman"
+            pacman --noconfirm -S --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc
+            is_ucrt64_mingw_dir /ucrt64/bin || { echo "FAIL: pacman-installed /ucrt64/bin failed UCRT64 MinGW check" >&2; exit 1; }
+            MINGW_BIN="/ucrt64/bin"
+          fi
+          echo "PION_WIN_MINGW_BIN=$MINGW_BIN" >> "$GITHUB_ENV"
+          "$MINGW_BIN/gcc.exe" --version | head -n 1
+          echo "verified UCRT64 MinGW bin=$MINGW_BIN"
 
       - name: Locate the runner's Python
         shell: pwsh
@@ -900,6 +929,22 @@ jobs:
             export PATH="$PATH:$PY_SHIM"
           fi
           python3 --version
+          case ":$PATH:" in
+            *":$PION_WIN_MINGW_BIN:"*) ;;
+            *) export PATH="$PATH:$PION_WIN_MINGW_BIN" ;;
+          esac
+          GCC_RESOLVED="$(command -v gcc 2>/dev/null || true)"
+          GXX_RESOLVED="$(command -v g++ 2>/dev/null || true)"
+          case "$GCC_RESOLVED" in
+            "$PION_WIN_MINGW_BIN"/*) ;;
+            *) echo "FAIL: unexpected gcc '$GCC_RESOLVED' (expected under $PION_WIN_MINGW_BIN)" >&2; exit 1 ;;
+          esac
+          case "$GXX_RESOLVED" in
+            "$PION_WIN_MINGW_BIN"/*) ;;
+            *) echo "FAIL: unexpected g++ '$GXX_RESOLVED' (expected under $PION_WIN_MINGW_BIN)" >&2; exit 1 ;;
+          esac
+          gcc --version | head -n 1
+          echo "mingw gcc=$GCC_RESOLVED g++=$GXX_RESOLVED x86_64-w64-mingw32-gcc=$(command -v x86_64-w64-mingw32-gcc 2>/dev/null || echo absent)"
           command -v openssl >/dev/null || { echo "FAIL: openssl CLI missing (std/tls e2e would be skipped)" >&2; exit 1; }
           sh scripts/test-windows.sh --e2e-only
 
@@ -911,7 +956,22 @@ jobs:
 
       - name: Cross-compiled amd64_win executable runs (output == native build)
         timeout-minutes: 1
-        run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-amd64_win.exe
+        run: |
+          case ":$PATH:" in
+            *":$PION_WIN_MINGW_BIN:"*) ;;
+            *) export PATH="$PATH:$PION_WIN_MINGW_BIN" ;;
+          esac
+          GCC_RESOLVED="$(command -v gcc 2>/dev/null || true)"
+          GXX_RESOLVED="$(command -v g++ 2>/dev/null || true)"
+          case "$GCC_RESOLVED" in
+            "$PION_WIN_MINGW_BIN"/*) ;;
+            *) echo "FAIL: unexpected gcc '$GCC_RESOLVED' (expected under $PION_WIN_MINGW_BIN)" >&2; exit 1 ;;
+          esac
+          case "$GXX_RESOLVED" in
+            "$PION_WIN_MINGW_BIN"/*) ;;
+            *) echo "FAIL: unexpected g++ '$GXX_RESOLVED' (expected under $PION_WIN_MINGW_BIN)" >&2; exit 1 ;;
+          esac
+          sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-amd64_win.exe
 
       - name: Check 60s duration target
         if: always()

@@ -526,12 +526,12 @@ bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-
 # costs no wall time, since the ~70 s foreground it overlaps is longer. bg_task, not bg_task_low:
 # it asserts wall-clock bounds, which a starved process would miss.
 bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain, Windows cases)" env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
+bg_task p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 # Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
 # Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
 # The script runs a Windows sample (its header and ACCEPT list say which rows
 # are left to macOS and Linux). CPU-bound and off the critical path: below
-# normal priority, like p98.
+# normal priority.
 bg_task_low embed "tests/e2e/embed_build_info/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
 mkdir -p "$TMP_DIR/p120_tmp"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
@@ -1136,37 +1136,50 @@ bg_task dial_unit "std/dial unit tests" sh -euc '
   printf "%s" "$J" | grep -q "\"ok\":true"
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"
+WAVE2_STARTED=0
+start_wave2() {
+  [ "$WAVE2_STARTED" -eq 0 ] || return 0
+  WAVE2_STARTED=1
+  # Launch p144 [0/4] and the pionc CLI checks early (after examples/text_stats
+  # + first 2 std packages, ~+18-20s) so they overlap the remaining std unit
+  # tests instead of tailing +35s past them (WIN_CSTUB_PAR MSVC and p144 [1/4]
+  # already started in Wave 1). Each works in its own temporary directory/CAS.
+  if command -v python3 >/dev/null 2>&1; then
+    bg_task p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  fi
+  # The pionc CLI checks below are independent of the foreground (each works in
+  # its own temporary directory) and run next to it in two background steps:
+  # test-setup-pion-ci.sh alone (22-27 s) and the five short checks one after
+  # another (15-24 s). Chained as one step they took 35-52 s and were the last
+  # step joined on 2 of 3 runs of 12-10.
+  PIONC_W="$(cygpath -w "$PIONC")"
+  bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain cases)" \
+    env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+  bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, diag wasm-size, docs, diag compile)" \
+    env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" sh -eu -c '
+      t() { T0=$(date +%s); "$@"; echo "[SUB_TIME] $(basename -- "$(dirname -- "$2")")/$(basename -- "$2"): $(( $(date +%s) - T0 ))s"; }
+      t python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$PIONC_W"
+      t python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$PIONC_W"
+      t python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$PIONC_W"
+      t python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$PIONC_W"
+      t python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$PIONC_W"
+    '
+  seg_mark "[5/5] start p144 [0/4] + CLI checks"
+}
+UNIT_DONE=0
 for TPKG in examples/text_stats $STD_UNIT; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'
   printf '%s' "$PKG_JSON" | grep -q '"failed":0'
+  UNIT_DONE=$((UNIT_DONE + 1))
+  if [ "$UNIT_DONE" -eq 3 ]; then
+    start_wave2
+  fi
 done
+start_wave2
 
 seg_mark "[5/5] std unit tests"
-# Launch p144 [0/4] and the pionc CLI checks once the std unit tests are done
-# (WIN_CSTUB_PAR MSVC and p144 [1/4] already started in Wave 1).
-if command -v python3 >/dev/null 2>&1; then
-  bg_task p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-fi
-# The pionc CLI checks below are independent of the foreground (each works in
-# its own temporary directory) and run next to it in two background steps:
-# test-setup-pion-ci.sh alone (22-27 s) and the five short checks one after
-# another (15-24 s). Chained as one step they took 35-52 s and were the last
-# step joined on 2 of 3 runs of 12-10.
-PIONC_W="$(cygpath -w "$PIONC")"
-bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain cases)" \
-  env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, diag wasm-size, docs, diag compile)" \
-  env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" sh -eu -c '
-    t() { T0=$(date +%s); "$@"; echo "[SUB_TIME] $(basename -- "$(dirname -- "$2")")/$(basename -- "$2"): $(( $(date +%s) - T0 ))s"; }
-    t python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$PIONC_W"
-    t python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$PIONC_W"
-    t python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$PIONC_W"
-    t python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$PIONC_W"
-    t python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$PIONC_W"
-  '
-seg_mark "[5/5] start p144 [0/4] + CLI checks"
 P27A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" | tr -d '\r')"
 echo "pionc_win run p27a_ergonomics_bug4 -> $P27A_OUT"
 if [ "$P27A_OUT" != "p27a_ergonomics_bug4 ok" ]; then
@@ -1364,6 +1377,37 @@ WIN_CSTUB_OUT3="$("$TMP_DIR/win_cstub_3.exe" | tr -d '\r')"
 [ "$WIN_CSTUB_OUT3" = "win_cstub=207,half=5" ] || { echo "FAIL: Windows cstub header-edit output mismatch: '$WIN_CSTUB_OUT3'" >&2; exit 1; }
 echo "[PASS] Windows cstub CAS (cold -> warm HIT -> header edit MISS) + extern \"C\" fn value smoke"
 seg_mark "[5/5] cstub CAS"
+
+# V1 benchmark checksums (`run --release`, timings printed for reference only):
+# launched here so it overlaps parallel cstub CAS (MinGW), locked git dependency,
+# and the tail of the other background steps (joined by bg_task_join_all below).
+bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" sh -eu -c '
+  ms() {
+    _t="$(date +%s%N 2>/dev/null || true)"
+    case "$_t" in
+      "" | *[!0-9]*) python3 -c "import time; print(int(time.time()*1000))" ;;
+      *) echo $((_t / 1000000)) ;;
+    esac
+  }
+  verify_bench() {
+    name="$1"
+    expected="$2"
+    shift 2
+    tb0=$(ms)
+    got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@" | tr -d "\r")"
+    tb1=$(ms)
+    echo "WINDOWS_X64 ${name}: $((tb1 - tb0))ms out='"'"'${got}'"'"'"
+    if [ "$got" != "$expected" ]; then
+      echo "FAIL: ${name} checksum mismatch! expected='"'"'${expected}'"'"' got='"'"'${got}'"'"'" >&2
+      exit 1
+    fi
+  }
+  verify_bench nbody "-0.169075164 -0.169083134"
+  verify_bench binarytrees "stretch=262143 long=131071 total=14592688"
+  verify_bench fannkuchredux "73196 38"
+  verify_bench mandelbrot_mt "6351041 721219984" -- 4
+  verify_bench hashmap_str "200000 208681440 205599 815496841"
+'
 
 # Multi-file parallel (--jobs 2) Windows cstub CAS E2E (< 15s):
 #   1) MSYS2 gcc/g++: par_lib (2 .c + 2 .cpp + par_hdr.h) + par_app (1 .c + test)
@@ -1605,36 +1649,6 @@ WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
 seg_mark "[5/5] locked git dependency"
 
-
-# V1 benchmark checksums (`run --release`, timings printed for reference only):
-# a background step that overlaps the tail of the other background steps.
-bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" sh -eu -c '
-  ms() {
-    _t="$(date +%s%N 2>/dev/null || true)"
-    case "$_t" in
-      "" | *[!0-9]*) python3 -c "import time; print(int(time.time()*1000))" ;;
-      *) echo $((_t / 1000000)) ;;
-    esac
-  }
-  verify_bench() {
-    name="$1"
-    expected="$2"
-    shift 2
-    tb0=$(ms)
-    got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@" | tr -d "\r")"
-    tb1=$(ms)
-    echo "WINDOWS_X64 ${name}: $((tb1 - tb0))ms out='"'"'${got}'"'"'"
-    if [ "$got" != "$expected" ]; then
-      echo "FAIL: ${name} checksum mismatch! expected='"'"'${expected}'"'"' got='"'"'${got}'"'"'" >&2
-      exit 1
-    fi
-  }
-  verify_bench nbody "-0.169075164 -0.169083134"
-  verify_bench binarytrees "stretch=262143 long=131071 total=14592688"
-  verify_bench fannkuchredux "73196 38"
-  verify_bench mandelbrot_mt "6351041 721219984" -- 4
-  verify_bench hashmap_str "200000 208681440 205599 815496841"
-'
 FP_ASM_WAS_RUNNING=0
 if bg_task_running fp_asm; then FP_ASM_WAS_RUNNING=1; fi
 bg_task_join_all
